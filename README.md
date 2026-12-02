@@ -12,13 +12,47 @@ The library focuses on BLE and supports both **Central** and **Peripheral** role
 
 ## Dependencies
 
-This library uses GLib 2.0. If needed, you can install it using `sudo apt install -y libglib2.0-dev`.
+This library uses GLib 2.0 and builds with CMake. On Debian, Ubuntu and Raspberry Pi OS:
+
+```sh
+sudo apt install -y cmake libglib2.0-dev
+```
+
+The tests also need `dbus-daemon` (package `dbus`, there on most systems).
 
 ## Building the code
 
+```sh
+cmake -S . -B build
+cmake --build build
+sudo cmake --install build   # optional: libBinc.a and the headers under /usr/local
 ```
-cmake .
-cmake --build .
+
+## Running the tests
+
+The tests need no Bluetooth hardware: they run on a private D-Bus of their own.
+
+```sh
+cmake -S . -B build -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+| Test | What it covers |
+|------|----------------|
+| `application_handles` | Stable local GATT handles and per-device notifications (peripheral role) |
+| `gatt_tree` | Keeping a device's GATT tree in line with BlueZ: object order, updates in place, removals, when a lookup reads the tree again |
+| `parser` | The `Parser` functions against IEEE 11073 and IEEE 754 |
+
+CI runs them for every pull request, and again with AddressSanitizer and UndefinedBehaviorSanitizer,
+where any finding fails the build. To do the same locally:
+
+```sh
+cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer" \
+      -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-asan
+ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan --output-on-failure
 ```
 
 ## Per-device notifications
@@ -78,13 +112,8 @@ so BlueZ can report assigned handles back to the exported objects. A database
 layout change still requires appropriate client cache invalidation; these APIs
 do not implement Service Changed handling.
 
-The isolated handle tests require `dbus-daemon`, but no Bluetooth hardware:
-
-```sh
-cmake -S . -B build -DBUILD_TESTING=ON
-cmake --build build --target application_handles_test
-ctest --test-dir build -R application_handles --output-on-failure
-```
+The handle tests are part of the test suite (see [Running the tests](#running-the-tests));
+`ctest --test-dir build -R application_handles` runs only them.
 
 ## Discovering devices
 
@@ -156,6 +185,41 @@ void on_connection_state_changed(Device *device, ConnectionState state, GError *
 If a connection attempt fails or times out after 25 seconds, the *connection_state* callback is called with an error.
 
 To disconnect a connected device, call `binc_device_disconnect(device)` and the device will be disconnected. Again, the *connection_state* callback will be called. If you want to remove the device from the DBus after disconnecting, you call `binc_adapter_remove_device(default_adapter, device)`.
+
+`binc_adapter_remove_device()` returns at once. `binc_adapter_remove_device_sync(adapter, device, &error)`
+waits for BlueZ and tells you whether the device, and its bond, is gone. Either way, binc frees the
+`Device` when BlueZ reports the removal, so don't use the pointer after the call.
+
+### Services, characteristics and their pointers
+
+When the services are resolved, binc reads the device's GATT tree (services, characteristics and
+descriptors) from BlueZ. Reading it again later updates the objects binc already has in place, adds
+what BlueZ added and drops only what BlueZ removed. So the `Service`, `Characteristic` and
+`Descriptor` pointers you get stay valid, with their notification subscriptions, until BlueZ removes
+those objects (after a disconnect, for a device that isn't bonded) or the `Device` is freed. You can
+keep a `Characteristic *`, for instance the one you receive notifications on, instead of looking it
+up every time.
+
+* If BlueZ resolves the services while the device is bonding, binc waits: it reads the tree, and calls
+  *services_resolved*, once BlueZ reports the result (the device's Paired or Bonded property).
+* `binc_device_read_char()`, `binc_device_write_char()`, `binc_device_start_notify()`,
+  `binc_device_stop_notify()`, `binc_device_read_desc()` and `binc_device_write_desc()` read the tree
+  again once when they can't find what they are asked for while the device is connected, for example
+  a service the peer added after connecting. They do this at most once a second per device, and that
+  read **blocks** until BlueZ answers.
+* `binc_device_refresh_services(device)` reads the tree again on request, also blocking. It doesn't
+  call *services_resolved*.
+* `binc_device_get_service()`, `binc_device_get_characteristic()` and the other getters never read
+  the tree again: they return what binc has.
+
+### The adapter's device list
+
+The adapter keeps its list of devices in line with BlueZ's signals. A device BlueZ announces again
+keeps its `Device` object, so your pointer and the callbacks you set on it stay valid. Before acting on
+the whole list, for example to remove every bond, call `binc_adapter_refresh_devices(adapter)`: it reads
+the devices from BlueZ again (blocking), adds the ones that are missing, drops the ones BlueZ no longer
+has (calling the device removal callback for each) and updates the rest. The result then doesn't depend
+on every signal having arrived.
 
 ## Reading and writing characteristics
 
@@ -244,7 +308,22 @@ void on_notify(Device *device, Characteristic *characteristic, GByteArray *byteA
 }
 ```
 
-The **Parser** object is a helper object that will help you parsing byte arrays.
+The **Parser** object reads values from a byte array in the byte order you give it (`LITTLE_ENDIAN`
+for the Bluetooth SIG's characteristics), moving past each value it reads:
+
+| Function | Reads |
+|----------|-------|
+| `parser_get_uint8`, `parser_get_sint8`, `parser_get_uint16`, `parser_get_sint16`, `parser_get_uint24`, `parser_get_uint32` | Integers |
+| `parser_get_sfloat` | IEEE 11073 16-bit SFLOAT |
+| `parser_get_float` | IEEE 11073 32-bit FLOAT, e.g. the Health Thermometer's temperature |
+| `parser_get_754half`, `parser_get_754float` | IEEE 754 binary16 and binary32 |
+| `parser_get_string` | The rest of the array, as a string |
+| `parser_get_date_time` | A Date Time: year, month, day, hours, minutes, seconds |
+
+`parser_get_float` and `parser_get_sfloat` are **not** IEEE 754: they are the base-10 formats of the
+Bluetooth health profiles, a mantissa times a power of ten. Their reserved values come back as `NAN`
+(NaN, NRes and reserved) and as `INFINITY` and `-INFINITY`, so check a result with `isnan()` and
+`isinf()` before you use it.
 
 ## Bonding
 Bonding is possible with this library. It supports 'confirmation' bonding (JustWorks) and PIN code bonding (passphrase).
@@ -403,8 +482,3 @@ The official Bluez documentation is a bit sparse but can be found here:
 
 You will notice that most original methods and properties are available in this library. In some cases, some adaptations have been done for convenience.
 
-
-## Installing on Raspberry Pi
-Assuming you have a default installation, you will need to install CMake and GLib:
-* sudo apt install -y cmake
-* sudo apt install -y libglib2.0-dev
