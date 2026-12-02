@@ -24,6 +24,7 @@
 #include <gio/gio.h>
 #include "logger.h"
 #include "device.h"
+#include "device_internal.h"
 #include "utility.h"
 #include "service_internal.h"
 #include "characteristic_internal.h"
@@ -705,16 +706,20 @@ void binc_device_set_bonding_state_changed_cb(Device *device, BondingStateChange
     device->bonding_state_callback = callback;
 }
 
-void binc_device_set_bonding_state(Device *device, BondingState bonding_state) {
+static void binc_internal_set_bonding_state(Device *device, BondingState bonding_state, const GError *error) {
     g_assert(device != NULL);
 
     BondingState old_state = device->bondingState;
     device->bondingState = bonding_state;
     if (device->bonding_state_callback != NULL) {
         if (device->bondingState != old_state) {
-            device->bonding_state_callback(device, device->bondingState, old_state, NULL);
+            device->bonding_state_callback(device, device->bondingState, old_state, error);
         }
     }
+}
+
+void binc_device_set_bonding_state(Device *device, BondingState bonding_state) {
+    binc_internal_set_bonding_state(device, bonding_state, NULL);
 }
 
 static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
@@ -742,6 +747,8 @@ static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
             if (device->connection_state == BINC_DISCONNECTED) {
                 g_dbus_connection_signal_unsubscribe(device->connection, device->device_prop_changed);
                 device->device_prop_changed = 0;
+                device->gatt_tree_pending = FALSE;
+                binc_internal_device_bonding_ended(device, NULL);
             }
         } else if (g_str_equal(property_name, DEVICE_PROPERTY_SERVICES_RESOLVED)) {
             device->services_resolved = g_variant_get_boolean(property_value);
@@ -862,6 +869,7 @@ static void binc_internal_device_pair_cb(GObject *source_object,
 
     if (error != NULL) {
         log_error(TAG, "failed to call '%s' (error %d: %s)", DEVICE_METHOD_PAIR, error->code, error->message);
+        binc_internal_device_bonding_ended(device, error);
         binc_device_internal_set_conn_state(device, BINC_DISCONNECTED, error);
         g_clear_error(&error);
     }
@@ -1202,6 +1210,16 @@ static void binc_internal_update_bonding_state(Device *device) {
     // stored keys. Use Paired only on BlueZ versions that don't report Bonded.
     const gboolean bonded = device->bonded_known ? device->bonded : device->paired;
     binc_device_set_bonding_state(device, bonded ? BINC_BONDED : BINC_BOND_NONE);
+}
+
+void binc_internal_device_bonding_ended(Device *device, const GError *error) {
+    g_assert(device != NULL);
+    if (device->bondingState != BINC_BONDING) return;
+
+    // BlueZ changed neither Paired nor Bonded, so what it last reported still holds.
+    const gboolean bonded = device->bonded_known ? device->bonded : device->paired;
+    binc_internal_set_bonding_state(device, bonded ? BINC_BONDED : BINC_BOND_NONE, error);
+    binc_internal_collect_gatt_tree_if_pending(device);
 }
 
 void binc_device_set_paired(Device *device, gboolean paired) {
