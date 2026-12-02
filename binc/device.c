@@ -75,6 +75,8 @@ struct binc_device {
     ConnectionState connection_state;
     gboolean services_resolved;
     gboolean service_discovery_started;
+    gboolean gatt_tree_pending; // services resolved while bonding: read the tree once bonding is over
+    gint64 last_gatt_refresh; // monotonic time of the last refresh after a lookup missed
     gboolean paired;
     gboolean bonded;
     gboolean bonded_known; // BlueZ >= 5.72 reports Bonded; older versions only Paired
@@ -328,10 +330,20 @@ static void binc_device_internal_set_conn_state(Device *device, ConnectionState 
     }
 }
 
+// A device's GATT objects live under its own path: /org/bluez/hci0/dev_XX/service000a/char000b.
+// Match the '/' too, so no device claims the objects of another whose path starts the same.
+static gboolean binc_internal_is_gatt_path_of(const Device *device, const char *object_path) {
+    const size_t len = strlen(device->path);
+    return strncmp(object_path, device->path, len) == 0 && object_path[len] == '/';
+}
+
 static void binc_internal_extract_service(Device *device, const char *object_path, GVariant *properties) {
     g_assert(device != NULL);
     g_assert(object_path != NULL);
     g_assert(properties != NULL);
+
+    // A service we have already keeps its object: its UUID can't change under the same path.
+    if (g_hash_table_contains(device->services, object_path)) return;
 
     char *uuid = NULL;
     const char *property_name;
@@ -355,12 +367,18 @@ static void binc_internal_extract_characteristic(Device *device, const char *obj
     g_assert(object_path != NULL);
     g_assert(properties != NULL);
 
-    Characteristic *characteristic = binc_characteristic_create(device, object_path);
-    binc_characteristic_set_read_cb(characteristic, &binc_on_characteristic_read);
-    binc_characteristic_set_write_cb(characteristic, &binc_on_characteristic_write);
-    binc_characteristic_set_notify_cb(characteristic, &binc_on_characteristic_notify);
-    binc_characteristic_set_notifying_state_change_cb(characteristic,
-                                                      &binc_on_characteristic_notification_state_changed);
+    // Update a characteristic we have in place, so the caller's pointers to it stay valid and so
+    // does its notification subscription.
+    Characteristic *characteristic = g_hash_table_lookup(device->characteristics, object_path);
+    const gboolean is_new = characteristic == NULL;
+    if (is_new) {
+        characteristic = binc_characteristic_create(device, object_path);
+        binc_characteristic_set_read_cb(characteristic, &binc_on_characteristic_read);
+        binc_characteristic_set_write_cb(characteristic, &binc_on_characteristic_write);
+        binc_characteristic_set_notify_cb(characteristic, &binc_on_characteristic_notify);
+        binc_characteristic_set_notifying_state_change_cb(characteristic,
+                                                          &binc_on_characteristic_notification_state_changed);
+    }
 
     const char *property_name;
     GVariantIter iter;
@@ -386,7 +404,9 @@ static void binc_internal_extract_characteristic(Device *device, const char *obj
         }
     }
 
-    // Get service and link the characteristic to the service
+    if (!is_new) return;
+
+    // Link the characteristic to its service; the services were all extracted first.
     Service *service = g_hash_table_lookup(device->services,
                                            binc_characteristic_get_service_path(characteristic));
     if (service != NULL) {
@@ -400,6 +420,7 @@ static void binc_internal_extract_characteristic(Device *device, const char *obj
     } else {
         log_error(TAG, "could not find service %s",
                   binc_characteristic_get_service_path(characteristic));
+        binc_characteristic_free(characteristic);
     }
 }
 
@@ -408,9 +429,13 @@ static void binc_internal_extract_descriptor(Device *device, const char *object_
     g_assert(object_path != NULL);
     g_assert(properties != NULL);
 
-    Descriptor *descriptor = binc_descriptor_create(device, object_path);
-    binc_descriptor_set_read_cb(descriptor, &binc_on_descriptor_read);
-    binc_descriptor_set_write_cb(descriptor, &binc_on_descriptor_write);
+    Descriptor *descriptor = g_hash_table_lookup(device->descriptors, object_path);
+    const gboolean is_new = descriptor == NULL;
+    if (is_new) {
+        descriptor = binc_descriptor_create(device, object_path);
+        binc_descriptor_set_read_cb(descriptor, &binc_on_descriptor_read);
+        binc_descriptor_set_write_cb(descriptor, &binc_on_descriptor_write);
+    }
 
     const char *property_name;
     GVariantIter iter;
@@ -427,7 +452,9 @@ static void binc_internal_extract_descriptor(Device *device, const char *object_
         }
     }
 
-    // Look up characteristic
+    if (!is_new) return;
+
+    // Look up its characteristic; the characteristics were all extracted first.
     Characteristic *characteristic = g_hash_table_lookup(device->characteristics,
                                                          binc_descriptor_get_char_path(descriptor));
     if (characteristic != NULL) {
@@ -441,7 +468,105 @@ static void binc_internal_extract_descriptor(Device *device, const char *object_
     } else {
         log_error(TAG, "could not find characteristic %s",
                   binc_descriptor_get_char_path(descriptor));
+        binc_descriptor_free(descriptor);
     }
+}
+
+// Extract this device's objects of one GATT interface from a GetManagedObjects reply, adding the
+// path of each to seen.
+static void binc_internal_extract_gatt_objects(Device *device, GVariant *result, const char *interface,
+                                               GHashTable *seen) {
+    GVariantIter *iter;
+    const char *object_path;
+    GVariant *ifaces_and_properties;
+
+    g_variant_get(result, "(a{oa{sa{sv}}})", &iter);
+    while (g_variant_iter_loop(iter, "{&o@a{sa{sv}}}", &object_path, &ifaces_and_properties)) {
+        if (!binc_internal_is_gatt_path_of(device, object_path)) continue;
+
+        GVariant *properties = g_variant_lookup_value(ifaces_and_properties, interface, G_VARIANT_TYPE_VARDICT);
+        if (properties == NULL) continue;
+
+        if (g_str_equal(interface, INTERFACE_SERVICE)) {
+            binc_internal_extract_service(device, object_path, properties);
+        } else if (g_str_equal(interface, INTERFACE_CHARACTERISTIC)) {
+            binc_internal_extract_characteristic(device, object_path, properties);
+        } else {
+            binc_internal_extract_descriptor(device, object_path, properties);
+        }
+        g_hash_table_add(seen, g_strdup(object_path));
+        g_variant_unref(properties);
+    }
+    g_variant_iter_free(iter);
+}
+
+// Paths in table that are not in seen: the objects BlueZ no longer has.
+static GList *binc_internal_gone_paths(GHashTable *table, GHashTable *seen) {
+    GList *gone = NULL;
+    GHashTableIter iter;
+    gpointer path;
+    g_hash_table_iter_init(&iter, table);
+    while (g_hash_table_iter_next(&iter, &path, NULL)) {
+        if (!g_hash_table_contains(seen, path)) gone = g_list_prepend(gone, g_strdup(path));
+    }
+    return gone;
+}
+
+// Bring the device's GATT tree in line with a GetManagedObjects reply: add the objects BlueZ has
+// and we don't, update the ones we have (keeping their objects, so pointers stay valid), and drop
+// the ones BlueZ no longer has. Parents are extracted before children, whatever order BlueZ sends
+// them in, and children are dropped before parents.
+static void binc_internal_merge_gatt_tree(Device *device, GVariant *result) {
+    g_assert(device != NULL);
+    g_assert(g_str_equal(g_variant_get_type_string(result), "(a{oa{sa{sv}}})"));
+
+    if (device->services == NULL) {
+        device->services = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                 g_free, (GDestroyNotify) binc_service_free);
+    }
+    if (device->characteristics == NULL) {
+        device->characteristics = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                        g_free, (GDestroyNotify) binc_characteristic_free);
+    }
+    if (device->descriptors == NULL) {
+        device->descriptors = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                    g_free, (GDestroyNotify) binc_descriptor_free);
+    }
+
+    GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    binc_internal_extract_gatt_objects(device, result, INTERFACE_SERVICE, seen);
+    binc_internal_extract_gatt_objects(device, result, INTERFACE_CHARACTERISTIC, seen);
+    binc_internal_extract_gatt_objects(device, result, INTERFACE_DESCRIPTOR, seen);
+
+    GList *gone = binc_internal_gone_paths(device->descriptors, seen);
+    for (GList *it = gone; it != NULL; it = it->next) {
+        Descriptor *descriptor = g_hash_table_lookup(device->descriptors, it->data);
+        Characteristic *characteristic = binc_descriptor_get_char(descriptor);
+        if (characteristic != NULL) binc_characteristic_remove_descriptor(characteristic, descriptor);
+        g_hash_table_remove(device->descriptors, it->data);
+    }
+    g_list_free_full(gone, g_free);
+
+    gone = binc_internal_gone_paths(device->characteristics, seen);
+    for (GList *it = gone; it != NULL; it = it->next) {
+        Characteristic *characteristic = g_hash_table_lookup(device->characteristics, it->data);
+        Service *service = binc_characteristic_get_service(characteristic);
+        if (service != NULL) binc_service_remove_characteristic(service, characteristic);
+        g_hash_table_remove(device->characteristics, it->data);
+    }
+    g_list_free_full(gone, g_free);
+
+    gone = binc_internal_gone_paths(device->services, seen);
+    for (GList *it = gone; it != NULL; it = it->next) {
+        g_hash_table_remove(device->services, it->data);
+    }
+    g_list_free_full(gone, g_free);
+    g_hash_table_destroy(seen);
+
+    if (device->services_list != NULL) {
+        g_list_free(device->services_list);
+    }
+    device->services_list = g_hash_table_get_values(device->services);
 }
 
 static void binc_internal_collect_gatt_tree_cb(GObject *source_object,
@@ -460,63 +585,12 @@ static void binc_internal_collect_gatt_tree_cb(GObject *source_object,
         if (error != NULL) {
             log_error(TAG, "call failed (error %d: %s)", error->code, error->message);
             g_clear_error(&error);
-            return;
         }
+        return;
     }
 
-    GVariantIter *iter;
-    const char *object_path;
-    GVariant *ifaces_and_properties;
-    if (result) {
-        if (device->services != NULL) {
-            g_hash_table_destroy(device->services);
-        }
-        device->services = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                 g_free, (GDestroyNotify) binc_service_free);
-
-        if (device->characteristics != NULL) {
-            g_hash_table_destroy(device->characteristics);
-        }
-        device->characteristics = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                        g_free, (GDestroyNotify) binc_characteristic_free);
-
-        if (device->descriptors != NULL) {
-            g_hash_table_destroy(device->descriptors);
-        }
-        device->descriptors = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                                    g_free, (GDestroyNotify) binc_descriptor_free);
-
-        g_assert(g_str_equal(g_variant_get_type_string(result), "(a{oa{sa{sv}}})"));
-        g_variant_get(result, "(a{oa{sa{sv}}})", &iter);
-        while (g_variant_iter_loop(iter, "{&o@a{sa{sv}}}", &object_path, &ifaces_and_properties)) {
-            if (g_str_has_prefix(object_path, device->path)) {
-                const char *interface_name;
-                GVariant *properties;
-                GVariantIter iter2;
-                g_variant_iter_init(&iter2, ifaces_and_properties);
-                while (g_variant_iter_loop(&iter2, "{&s@a{sv}}", &interface_name, &properties)) {
-                    if (g_str_equal(interface_name, INTERFACE_SERVICE)) {
-                        binc_internal_extract_service(device, object_path, properties);
-                    } else if (g_str_equal(interface_name, INTERFACE_CHARACTERISTIC)) {
-                        binc_internal_extract_characteristic(device, object_path, properties);
-                    } else if (g_str_equal(interface_name, INTERFACE_DESCRIPTOR)) {
-                        binc_internal_extract_descriptor(device, object_path, properties);
-
-                    }
-                }
-            }
-        }
-
-        if (iter != NULL) {
-            g_variant_iter_free(iter);
-        }
-        g_variant_unref(result);
-    }
-
-    if (device->services_list != NULL) {
-        g_list_free(device->services_list);
-    }
-    device->services_list = g_hash_table_get_values(device->services);
+    binc_internal_merge_gatt_tree(device, result);
+    g_variant_unref(result);
 
     log_debug(TAG, "found %d services", g_list_length(device->services_list));
     if (device->services_resolved_callback != NULL) {
@@ -528,6 +602,7 @@ static void binc_collect_gatt_tree(Device *device) {
     g_assert(device != NULL);
 
     device->service_discovery_started = TRUE;
+    device->gatt_tree_pending = FALSE;
     g_dbus_connection_call(device->connection,
                            BLUEZ_DBUS,
                            "/",
@@ -540,6 +615,87 @@ static void binc_collect_gatt_tree(Device *device) {
                            device->cancellable,
                            (GAsyncReadyCallback) binc_internal_collect_gatt_tree_cb,
                            device);
+}
+
+// BlueZ resolved the services while we were bonding, and we waited: read the tree now that the
+// bonding is over (whether it succeeded or not).
+static void binc_internal_collect_gatt_tree_if_pending(Device *device) {
+    if (device->gatt_tree_pending && device->services_resolved && device->bondingState != BINC_BONDING) {
+        binc_collect_gatt_tree(device);
+    }
+}
+
+gboolean binc_device_refresh_services(Device *device) {
+    g_assert(device != NULL);
+
+    GError *error = NULL;
+    GVariant *result = g_dbus_connection_call_sync(device->connection,
+                                                   BLUEZ_DBUS,
+                                                   "/",
+                                                   "org.freedesktop.DBus.ObjectManager",
+                                                   "GetManagedObjects",
+                                                   NULL,
+                                                   G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
+                                                   G_DBUS_CALL_FLAGS_NONE,
+                                                   -1,
+                                                   device->cancellable,
+                                                   &error);
+    if (result == NULL) {
+        log_debug(TAG, "could not read the GATT tree of %s (%s)", device->address,
+                  error != NULL ? error->message : "no reply");
+        g_clear_error(&error);
+        return FALSE;
+    }
+
+    binc_internal_merge_gatt_tree(device, result);
+    g_variant_unref(result);
+    log_debug(TAG, "GATT tree of %s read again: %d services", device->address,
+              g_list_length(device->services_list));
+    return TRUE;
+}
+
+// At most one refresh per second when a lookup misses, so a caller that keeps asking for a
+// characteristic the device doesn't have doesn't block on BlueZ every time.
+#define GATT_REFRESH_MIN_INTERVAL_US G_USEC_PER_SEC
+
+// Read the GATT tree again because a lookup missed, if that can help: only while the device is
+// connected with its services resolved, and not more often than GATT_REFRESH_MIN_INTERVAL_US.
+static gboolean binc_internal_refresh_after_miss(const Device *device, const char *what) {
+    Device *mutable_device = (Device *) device;
+    if (device->connection_state != BINC_CONNECTED || !device->services_resolved) return FALSE;
+
+    const gint64 now = g_get_monotonic_time();
+    if (device->last_gatt_refresh != 0 && now - device->last_gatt_refresh < GATT_REFRESH_MIN_INTERVAL_US) {
+        return FALSE;
+    }
+    mutable_device->last_gatt_refresh = now;
+    log_debug(TAG, "%s not found on %s, reading its GATT tree again", what, device->address);
+    return binc_device_refresh_services(mutable_device);
+}
+
+// binc_device_get_characteristic, reading the GATT tree again once if the characteristic is
+// missing: our copy can lag behind BlueZ's.
+static Characteristic *binc_internal_find_characteristic(const Device *device, const char *service_uuid,
+                                                         const char *characteristic_uuid) {
+    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    if (characteristic == NULL && binc_internal_refresh_after_miss(device, characteristic_uuid)) {
+        characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    }
+    return characteristic;
+}
+
+// The same for a descriptor.
+static Descriptor *binc_internal_find_descriptor(const Device *device, const char *service_uuid,
+                                                 const char *characteristic_uuid, const char *desc_uuid) {
+    Characteristic *characteristic = binc_internal_find_characteristic(device, service_uuid, characteristic_uuid);
+    if (characteristic == NULL) return NULL;
+
+    Descriptor *descriptor = binc_characteristic_get_descriptor(characteristic, desc_uuid);
+    if (descriptor == NULL && binc_internal_refresh_after_miss(device, desc_uuid)) {
+        characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+        if (characteristic != NULL) descriptor = binc_characteristic_get_descriptor(characteristic, desc_uuid);
+    }
+    return descriptor;
 }
 
 void binc_device_set_bonding_state_changed_cb(Device *device, BondingStateChangedCallback callback) {
@@ -590,8 +746,14 @@ static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
         } else if (g_str_equal(property_name, DEVICE_PROPERTY_SERVICES_RESOLVED)) {
             device->services_resolved = g_variant_get_boolean(property_value);
             log_debug(TAG, "ServicesResolved %s", device->services_resolved ? "true" : "false");
-            if (device->services_resolved == TRUE && device->bondingState != BINC_BONDING) {
-                binc_collect_gatt_tree(device);
+            if (device->services_resolved == TRUE) {
+                // While bonding, BlueZ may still change the tree (an encrypted link can reveal
+                // more): read it once the bonding is over.
+                if (device->bondingState == BINC_BONDING) {
+                    device->gatt_tree_pending = TRUE;
+                } else {
+                    binc_collect_gatt_tree(device);
+                }
             }
 
             if (device->services_resolved == FALSE && device->connection_state == BINC_CONNECTED) {
@@ -601,16 +763,13 @@ static void binc_device_changed(__attribute__((unused)) GDBusConnection *conn,
             device->paired = g_variant_get_boolean(property_value);
             log_debug(TAG, "Paired %s", device->paired ? "true" : "false");
             binc_internal_update_bonding_state(device);
-
-            // If gatt-tree has not been built yet, start building it
-            if (device->services == NULL && device->services_resolved && !device->service_discovery_started) {
-                binc_collect_gatt_tree(device);
-            }
+            binc_internal_collect_gatt_tree_if_pending(device);
         } else if (g_str_equal(property_name, DEVICE_PROPERTY_BONDED)) {
             device->bonded = g_variant_get_boolean(property_value);
             device->bonded_known = TRUE;
             log_debug(TAG, "Bonded %s", device->bonded ? "true" : "false");
             binc_internal_update_bonding_state(device);
+            binc_internal_collect_gatt_tree_if_pending(device);
         }
     }
 
@@ -848,7 +1007,7 @@ gboolean binc_device_read_char(const Device *device, const char *service_uuid, c
     g_assert(is_valid_uuid(service_uuid));
     g_assert(is_valid_uuid(characteristic_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    Characteristic *characteristic = binc_internal_find_characteristic(device, service_uuid, characteristic_uuid);
     if (characteristic != NULL && binc_characteristic_supports_read(characteristic)) {
         binc_characteristic_read(characteristic);
         return TRUE;
@@ -862,12 +1021,7 @@ gboolean binc_device_read_desc(const Device *device, const char *service_uuid,
     g_assert(is_valid_uuid(characteristic_uuid));
     g_assert(is_valid_uuid(desc_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
-    if (characteristic == NULL) {
-        return FALSE;
-    }
-
-    Descriptor *descriptor = binc_characteristic_get_descriptor(characteristic, desc_uuid);
+    Descriptor *descriptor = binc_internal_find_descriptor(device, service_uuid, characteristic_uuid, desc_uuid);
     if (descriptor == NULL) {
         return FALSE;
     }
@@ -882,12 +1036,7 @@ gboolean binc_device_write_desc(const Device *device, const char *service_uuid,
     g_assert(is_valid_uuid(characteristic_uuid));
     g_assert(is_valid_uuid(desc_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
-    if (characteristic == NULL) {
-        return FALSE;
-    }
-
-    Descriptor *descriptor = binc_characteristic_get_descriptor(characteristic, desc_uuid);
+    Descriptor *descriptor = binc_internal_find_descriptor(device, service_uuid, characteristic_uuid, desc_uuid);
     if (descriptor == NULL) {
         return FALSE;
     }
@@ -908,7 +1057,7 @@ gboolean binc_device_write_char(const Device *device, const char *service_uuid, 
     g_assert(is_valid_uuid(service_uuid));
     g_assert(is_valid_uuid(characteristic_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    Characteristic *characteristic = binc_internal_find_characteristic(device, service_uuid, characteristic_uuid);
     if (characteristic != NULL && binc_characteristic_supports_write(characteristic, writeType)) {
         binc_characteristic_write(characteristic, byteArray, writeType);
         return TRUE;
@@ -933,7 +1082,7 @@ gboolean binc_device_start_notify(const Device *device, const char *service_uuid
     g_assert(is_valid_uuid(service_uuid));
     g_assert(is_valid_uuid(characteristic_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    Characteristic *characteristic = binc_internal_find_characteristic(device, service_uuid, characteristic_uuid);
     if (characteristic != NULL && binc_characteristic_supports_notify(characteristic)) {
         binc_characteristic_start_notify(characteristic);
         return TRUE;
@@ -946,7 +1095,7 @@ gboolean binc_device_stop_notify(const Device *device, const char *service_uuid,
     g_assert(is_valid_uuid(service_uuid));
     g_assert(is_valid_uuid(characteristic_uuid));
 
-    Characteristic *characteristic = binc_device_get_characteristic(device, service_uuid, characteristic_uuid);
+    Characteristic *characteristic = binc_internal_find_characteristic(device, service_uuid, characteristic_uuid);
     if (characteristic != NULL && binc_characteristic_supports_notify(characteristic) && binc_characteristic_is_notifying(characteristic)) {
         binc_characteristic_stop_notify(characteristic);
         return TRUE;

@@ -607,6 +607,13 @@ void binc_characteristic_add_descriptor(Characteristic *characteristic, Descript
     characteristic->descriptors = g_list_append(characteristic->descriptors, descriptor);
 }
 
+void binc_characteristic_remove_descriptor(Characteristic *characteristic, Descriptor *descriptor) {
+    g_assert(characteristic != NULL);
+    g_assert(descriptor != NULL);
+
+    characteristic->descriptors = g_list_remove(characteristic->descriptors, descriptor);
+}
+
 Descriptor *binc_characteristic_get_descriptor(const Characteristic *characteristic, const char* desc_uuid) {
     g_assert(characteristic != NULL);
     g_assert(is_valid_uuid(desc_uuid));
