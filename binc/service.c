@@ -78,6 +78,13 @@ void binc_service_add_characteristic(Service *service, Characteristic *character
     service->characteristics = g_list_append(service->characteristics, characteristic);
 }
 
+void binc_service_remove_characteristic(Service *service, Characteristic *characteristic) {
+    g_assert(service != NULL);
+    g_assert(characteristic != NULL);
+
+    service->characteristics = g_list_remove(service->characteristics, characteristic);
+}
+
 GList *binc_service_get_characteristics(const Service *service) {
     g_assert(service != NULL);
     return service->characteristics;

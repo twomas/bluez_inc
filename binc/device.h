@@ -100,6 +100,20 @@ GList *binc_device_get_services(const Device *device);
 
 Service *binc_device_get_service(const Device *device, const char *service_uuid);
 
+/**
+ * Read this device's GATT tree (services, characteristics, descriptors) from BlueZ again and bring
+ * ours in line: objects BlueZ added are added, the ones it removed are dropped, and the rest are
+ * updated in place, so Service, Characteristic and Descriptor pointers to them stay valid.
+ *
+ * binc_device_read_char(), _write_char(), _start_notify(), _stop_notify(), _read_desc() and
+ * _write_desc() already do this once when they can't find what they're asked for while the device
+ * is connected (at most once a second), so callers rarely need it. The services resolved callback
+ * is not called. Blocks until BlueZ answers; call it from the thread that runs binc's main context.
+ *
+ * @return TRUE if BlueZ answered and the tree was brought in line, FALSE otherwise (tree unchanged)
+ */
+gboolean binc_device_refresh_services(Device *device);
+
 Characteristic *binc_device_get_characteristic(const Device *device,
                                                const char *service_uuid, const char *characteristic_uuid);
 
