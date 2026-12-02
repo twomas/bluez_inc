@@ -287,6 +287,106 @@ static void test_tree_pending_while_bonding(void) {
     binc_device_free(device);
 }
 
+// ---------------------------------------------------------------------------------------
+// Bonding that ends without BlueZ changing Paired or Bonded
+
+static int bonding_calls;
+static BondingState bonding_new, bonding_old;
+static gchar *bonding_error;
+
+static void on_bonding_state(Device *device, BondingState new_state, BondingState old_state, const GError *error) {
+    bonding_calls++;
+    bonding_new = new_state;
+    bonding_old = old_state;
+    g_free(bonding_error);
+    bonding_error = error != NULL ? g_strdup(error->message) : NULL;
+}
+
+static Device *bonding_device(void) {
+    bonding_calls = 0;
+    g_clear_pointer(&bonding_error, g_free);
+    Device *device = test_device();
+    binc_device_set_bonding_state_changed_cb(device, on_bonding_state);
+    device->connection_state = BINC_CONNECTED;
+    device->bondingState = BINC_BONDING; // as the agent leaves it
+    return device;
+}
+
+// Let a GetManagedObjects started on the test bus (which has no BlueZ) fail before freeing.
+static void finish_pending_calls(void) {
+    for (int i = 0; i < 50 && g_main_context_iteration(NULL, FALSE); i++) {}
+}
+
+// Pair failed: the state goes back to what BlueZ last reported, the callback gets the error, and
+// the GATT tree that waited for the bonding is read.
+static void test_bonding_ended_by_failed_pair(void) {
+    Device *device = bonding_device();
+    device->services_resolved = TRUE;
+    device->gatt_tree_pending = TRUE;
+
+    GError *error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_FAILED, "Authentication Failed");
+    binc_internal_device_bonding_ended(device, error);
+    g_error_free(error);
+
+    g_assert_cmpint(device->bondingState, ==, BINC_BOND_NONE);
+    g_assert_cmpint(bonding_calls, ==, 1);
+    g_assert_cmpint(bonding_new, ==, BINC_BOND_NONE);
+    g_assert_cmpint(bonding_old, ==, BINC_BONDING);
+    g_assert_cmpstr(bonding_error, ==, "Authentication Failed");
+    g_assert_false(device->gatt_tree_pending);
+    g_assert_true(device->service_discovery_started);
+
+    finish_pending_calls();
+    binc_device_free(device);
+}
+
+// A device that was already bonded stays bonded when a new bonding attempt fails.
+static void test_bonding_ended_keeps_an_existing_bond(void) {
+    Device *device = bonding_device();
+    device->bonded = TRUE;
+    device->bonded_known = TRUE;
+
+    binc_internal_device_bonding_ended(device, NULL);
+    g_assert_cmpint(device->bondingState, ==, BINC_BONDED);
+    g_assert_cmpint(bonding_calls, ==, 1);
+    g_assert_null(bonding_error);
+    g_assert_false(device->service_discovery_started); // nothing was waiting
+    binc_device_free(device);
+}
+
+// Not bonding: nothing changes, no callback.
+static void test_bonding_ended_when_not_bonding(void) {
+    Device *device = bonding_device();
+    device->bondingState = BINC_BOND_NONE;
+    binc_internal_device_bonding_ended(device, NULL);
+    g_assert_cmpint(bonding_calls, ==, 0);
+    binc_device_free(device);
+}
+
+// The link dropped while bonding: bonding is over, and there is no tree left to wait for.
+static void test_bonding_ended_by_disconnect(void) {
+    Device *device = bonding_device();
+    device->services_resolved = TRUE;
+    device->gatt_tree_pending = TRUE;
+    subscribe_prop_changed(device);
+
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&props, "{sv}", "Connected", g_variant_new_boolean(FALSE));
+    GVariant *params = g_variant_ref_sink(g_variant_new("(s@a{sv}@as)", "org.bluez.Device1",
+                                                        g_variant_builder_end(&props),
+                                                        g_variant_new_strv(NULL, 0)));
+    binc_device_changed(NULL, NULL, NULL, NULL, NULL, params, device);
+    g_variant_unref(params);
+
+    g_assert_cmpint(device->connection_state, ==, BINC_DISCONNECTED);
+    g_assert_cmpint(device->bondingState, ==, BINC_BOND_NONE);
+    g_assert_cmpint(bonding_calls, ==, 1);
+    g_assert_false(device->gatt_tree_pending);
+    g_assert_false(device->service_discovery_started);
+    binc_device_free(device);
+}
+
 int main(int argc, char **argv) {
     g_test_init(&argc, &argv, NULL);
     GTestDBus *bus = g_test_dbus_new(G_TEST_DBUS_NONE);
@@ -305,7 +405,12 @@ int main(int argc, char **argv) {
     g_test_add_func("/device/gatt-tree/foreign-and-orphan", test_foreign_and_orphan_objects);
     g_test_add_func("/device/gatt-tree/refresh-after-miss", test_refresh_after_miss_conditions);
     g_test_add_func("/device/gatt-tree/pending-while-bonding", test_tree_pending_while_bonding);
+    g_test_add_func("/device/bonding/ended-by-failed-pair", test_bonding_ended_by_failed_pair);
+    g_test_add_func("/device/bonding/keeps-an-existing-bond", test_bonding_ended_keeps_an_existing_bond);
+    g_test_add_func("/device/bonding/ended-when-not-bonding", test_bonding_ended_when_not_bonding);
+    g_test_add_func("/device/bonding/ended-by-disconnect", test_bonding_ended_by_disconnect);
     int result = g_test_run();
+    g_free(bonding_error);
 
     g_dbus_connection_close_sync(test_connection, NULL, &error);
     g_assert_no_error(error);

@@ -90,6 +90,7 @@ static void bluez_agent_method_call(GDBusConnection *conn,
             g_dbus_method_invocation_return_value(invocation, g_variant_new("(u)", pass));
         } else {
             g_dbus_method_invocation_return_dbus_error(invocation, "org.bluez.Error.Rejected", "No passkey inputted");
+            if (device != NULL) binc_internal_device_bonding_ended(device, NULL);
         }
     } else if (g_str_equal(method, "DisplayPasskey")) {
         g_variant_get(params, "(ouq)", &object_path, &pass, &entered);
@@ -115,6 +116,7 @@ static void bluez_agent_method_call(GDBusConnection *conn,
                 g_dbus_method_invocation_return_value(invocation, NULL);
             } else {
                 g_dbus_method_invocation_return_dbus_error(invocation, "org.bluez.Error.Rejected", "Pairing rejected");
+                if (device != NULL) binc_internal_device_bonding_ended(device, NULL);
             }
         } else {
             g_dbus_method_invocation_return_value(invocation, NULL);

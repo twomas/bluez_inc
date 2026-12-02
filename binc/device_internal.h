@@ -65,6 +65,14 @@ void binc_device_set_service_data(Device *device, GHashTable *service_data);
 
 void binc_device_set_bonding_state(Device *device, BondingState bonding_state);
 
+/**
+ * A bonding that was in progress (BINC_BONDING) ended without BlueZ changing the device's Paired or
+ * Bonded property: Pair failed, the agent refused, or the link dropped. Sets the bonding state from
+ * what BlueZ last reported, passes error (may be NULL) to the bonding state callback, and reads the
+ * GATT tree if its services were resolved while bonding. Does nothing if the device isn't bonding.
+ */
+void binc_internal_device_bonding_ended(Device *device, const GError *error);
+
 void binc_device_set_is_central(Device *device, gboolean is_central);
 
 void binc_internal_device_update_property(Device *device, const char *property_name, GVariant *property_value);
