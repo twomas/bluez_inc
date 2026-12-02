@@ -64,7 +64,29 @@ void binc_adapter_set_discovery_filter(Adapter *adapter, short rssi_threshold, c
 
 void binc_adapter_remove_device(Adapter *adapter, Device *device);
 
+/**
+ * Like binc_adapter_remove_device, but waits for BlueZ's answer, so the caller knows whether the
+ * device (and its bond) is gone. BlueZ reports the removal afterwards, which frees the Device: don't
+ * use the Device pointer after this call. Call it from the thread that runs binc's main context.
+ *
+ * @return TRUE if BlueZ removed the device; FALSE with error set (if not NULL) otherwise
+ */
+gboolean binc_adapter_remove_device_sync(Adapter *adapter, Device *device, GError **error);
+
 GList *binc_adapter_get_devices(const Adapter *adapter);
+
+/**
+ * Re-read this adapter's devices from BlueZ (GetManagedObjects) and bring the device list in line:
+ * devices BlueZ has but the list lacks are added, devices the list has but BlueZ no longer has are
+ * removed (the device removal callback is called for each, and their Device pointers become invalid),
+ * and the properties of the rest are updated. Use it before acting on the whole list, e.g. erasing
+ * all bonds, so the result doesn't depend on every InterfacesAdded/Removed signal having arrived.
+ *
+ * Blocks until BlueZ answers. Call it from the thread that runs binc's main context.
+ *
+ * @return TRUE if BlueZ answered and the list was refreshed, FALSE otherwise (list left unchanged)
+ */
+gboolean binc_adapter_refresh_devices(Adapter *adapter);
 
 GList *binc_adapter_get_connected_devices(const Adapter *adapter);
 

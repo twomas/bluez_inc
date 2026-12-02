@@ -86,6 +86,7 @@ struct binc_adapter {
     DiscoveryFilter discovery_filter;
 
     GDBusConnection *connection;  // Borrowed
+    GCancellable *cancellable; // Owned; cancelled on free so pending replies never touch a freed adapter
     guint device_prop_changed;
     guint adapter_prop_changed;
     guint iface_added;
@@ -116,6 +117,14 @@ static void remove_signal_subscribers(Adapter *adapter) {
     adapter->iface_removed = 0;
 }
 
+static gboolean is_device_path_of_adapter(const Adapter *adapter, const char *path) {
+    // "/org/bluez/hci0/dev_..." belongs to hci0, but not to "/org/bluez/hci" or to hci1 vs hci10
+    const size_t len = strlen(adapter->path);
+    return strncmp(path, adapter->path, len) == 0 && path[len] == '/';
+}
+
+static void sync_devices_with_managed_objects(Adapter *adapter, GVariant *result);
+
 static void free_discovery_filter(Adapter *adapter) {
     g_assert(adapter != NULL);
 
@@ -136,6 +145,10 @@ static void free_discovery_filter(Adapter *adapter) {
 
 void binc_adapter_free(Adapter *adapter) {
     g_assert(adapter != NULL);
+
+    // Drop the replies to our pending calls; the calls themselves still reach BlueZ
+    g_cancellable_cancel(adapter->cancellable);
+    g_clear_object(&adapter->cancellable);
 
     remove_signal_subscribers(adapter);
 
@@ -171,7 +184,8 @@ static void binc_internal_adapter_call_method_cb(__attribute__((unused)) GObject
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -195,7 +209,7 @@ static void binc_internal_adapter_call_method(Adapter *adapter, const char *meth
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           adapter->cancellable,
                            (GAsyncReadyCallback) binc_internal_adapter_call_method_cb,
                            adapter);
 }
@@ -378,10 +392,16 @@ static void binc_internal_device_appeared(__attribute__((unused)) GDBusConnectio
         if (g_str_equal(interface_name, INTERFACE_DEVICE)) {
 
             // Skip this device if it is not for this adapter
-            if (!g_str_has_prefix(object, adapter->path))
+            if (!is_device_path_of_adapter(adapter, object))
                 continue;
 
-            Device *device = binc_device_create(object, adapter);
+            // BlueZ can announce a device we already have (e.g. after bluetoothd restarts).
+            // Update that Device instead of replacing it: callers may hold its pointer.
+            Device *device = g_hash_table_lookup(adapter->devices_cache, object);
+            if (device == NULL) {
+                device = binc_device_create(object, adapter);
+                g_hash_table_insert(adapter->devices_cache, g_strdup(binc_device_get_path(device)), device);
+            }
 
             char *property_name = NULL;
             GVariantIter iter;
@@ -391,10 +411,6 @@ static void binc_internal_device_appeared(__attribute__((unused)) GDBusConnectio
                 binc_internal_device_update_property(device, property_name, property_value);
                 g_variant_unref(property_value);
             }
-
-            g_hash_table_insert(adapter->devices_cache,
-                                g_strdup(binc_device_get_path(device)),
-                                device);
 
             if (adapter->discovery_state == BINC_DISCOVERY_STARTED && binc_device_get_connection_state(device) == BINC_DISCONNECTED) {
                 deliver_discovery_result(adapter, device);
@@ -485,7 +501,7 @@ static void binc_internal_device_changed(__attribute__((unused)) GDBusConnection
 
     Device *device = g_hash_table_lookup(adapter->devices_cache, path);
     if (device == NULL) {
-        if (g_str_has_prefix(path, adapter->path)) {
+        if (is_device_path_of_adapter(adapter, path)) {
             device = binc_device_create(path, adapter);
             g_hash_table_insert(adapter->devices_cache, g_strdup(binc_device_get_path(device)), device);
             binc_internal_device_getall_properties(adapter, device);
@@ -604,6 +620,7 @@ static Adapter *binc_adapter_create(GDBusConnection *connection, const char *pat
 
     Adapter *adapter = g_new0(Adapter, 1);
     adapter->connection = connection;
+    adapter->cancellable = g_cancellable_new();
     adapter->path = g_strdup(path);
     adapter->alias = NULL;
     adapter->discovery_filter.rssi = -255;
@@ -612,21 +629,6 @@ static Adapter *binc_adapter_create(GDBusConnection *connection, const char *pat
     adapter->user_data = NULL;
     setup_signal_subscribers(adapter);
     return adapter;
-}
-
-static Adapter *binc_internal_get_adapter_by_path(GPtrArray *adapters, const char *path) {
-    g_assert(adapters != NULL);
-    g_assert(path != NULL);
-    g_assert(strlen(path) > 0);
-
-    for (guint i = 0; i < adapters->len; i++) {
-        Adapter *adapter = g_ptr_array_index(adapters, i);
-        const char *adapter_path = binc_adapter_get_path(adapter);
-        if (g_str_has_prefix(path, adapter_path)) {
-            return adapter;
-        }
-    }
-    return NULL;
 }
 
 GPtrArray *binc_adapter_find_all(GDBusConnection *dbusConnection) {
@@ -697,26 +699,17 @@ GPtrArray *binc_adapter_find_all(GDBusConnection *dbusConnection) {
                         g_variant_unref(property_value);
                     }
                     g_ptr_array_add(binc_adapters, adapter);
-                } else if (g_str_equal(interface_name, INTERFACE_DEVICE)) {
-                    Adapter *adapter = binc_internal_get_adapter_by_path(binc_adapters, object_path);
-                    Device *device = binc_device_create(object_path, adapter);
-                    g_hash_table_insert(adapter->devices_cache, g_strdup(binc_device_get_path(device)), device);
-
-                    char *property_name;
-                    GVariantIter iter4;
-                    GVariant *property_value;
-                    g_variant_iter_init(&iter4, properties);
-                    while (g_variant_iter_next(&iter4, "{&sv}", &property_name, &property_value)) {
-                        binc_internal_device_update_property(device, property_name, property_value);
-                        g_variant_unref(property_value);
-                    }
-                    log_debug(TAG, "found device %s '%s'", object_path, binc_device_get_name(device));
                 }
             }
         }
 
         if (iter != NULL) {
             g_variant_iter_free(iter);
+        }
+
+        // Devices after all adapters are known, so BlueZ's object order doesn't matter
+        for (guint i = 0; i < binc_adapters->len; i++) {
+            sync_devices_with_managed_objects(g_ptr_array_index(binc_adapters, i), result);
         }
         g_variant_unref(result);
     }
@@ -774,7 +767,8 @@ static void binc_internal_start_discovery_cb(__attribute__((unused)) GObject *so
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
 
     if (error != NULL) {
         log_error(TAG, "failed to call '%s' (error %d: %s)", METHOD_START_DISCOVERY, error->code, error->message);
@@ -806,7 +800,7 @@ void binc_adapter_start_discovery(Adapter *adapter) {
                                NULL,
                                G_DBUS_CALL_FLAGS_NONE,
                                -1,
-                               NULL,
+                               adapter->cancellable,
                                (GAsyncReadyCallback) binc_internal_start_discovery_cb,
                                adapter);
     }
@@ -819,7 +813,8 @@ static void binc_internal_stop_discovery_cb(__attribute__((unused)) GObject *sou
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
 
     if (error != NULL) {
         log_error(TAG, "failed to call '%s' (error %d: %s)", METHOD_STOP_DISCOVERY, error->code, error->message);
@@ -849,7 +844,7 @@ void binc_adapter_stop_discovery(Adapter *adapter) {
                                NULL,
                                G_DBUS_CALL_FLAGS_NONE,
                                -1,
-                               NULL,
+                               adapter->cancellable,
                                (GAsyncReadyCallback) binc_internal_stop_discovery_cb,
                                adapter);
     }
@@ -864,9 +859,127 @@ void binc_adapter_remove_device(Adapter *adapter, Device *device) {
                                       g_variant_new("(o)", binc_device_get_path(device)));
 }
 
+gboolean binc_adapter_remove_device_sync(Adapter *adapter, Device *device, GError **error) {
+    g_assert(adapter != NULL);
+    g_assert(device != NULL);
+
+    log_debug(TAG, "removing %s (%s)", binc_device_get_name(device), binc_device_get_address(device));
+    GError *local_error = NULL;
+    GVariant *result = g_dbus_connection_call_sync(adapter->connection,
+                                                   BLUEZ_DBUS,
+                                                   adapter->path,
+                                                   INTERFACE_ADAPTER,
+                                                   METHOD_REMOVE_DEVICE,
+                                                   g_variant_new("(o)", binc_device_get_path(device)),
+                                                   NULL,
+                                                   G_DBUS_CALL_FLAGS_NONE,
+                                                   -1,
+                                                   NULL,
+                                                   &local_error);
+    if (result == NULL) {
+        log_error(TAG, "failed to remove %s (error %d: %s)", binc_device_get_path(device),
+                  local_error->code, local_error->message);
+        g_propagate_error(error, local_error);
+        return FALSE;
+    }
+    g_variant_unref(result);
+    return TRUE;
+}
+
 GList *binc_adapter_get_devices(const Adapter *adapter) {
     g_assert (adapter != NULL);
     return g_hash_table_get_values(adapter->devices_cache);
+}
+
+gboolean binc_adapter_refresh_devices(Adapter *adapter) {
+    g_assert(adapter != NULL);
+
+    GError *error = NULL;
+    GVariant *result = g_dbus_connection_call_sync(adapter->connection,
+                                                   BLUEZ_DBUS,
+                                                   "/",
+                                                   INTERFACE_OBJECT_MANAGER,
+                                                   "GetManagedObjects",
+                                                   NULL,
+                                                   G_VARIANT_TYPE("(a{oa{sa{sv}}})"),
+                                                   G_DBUS_CALL_FLAGS_NONE,
+                                                   -1,
+                                                   NULL,
+                                                   &error);
+    if (result == NULL) {
+        log_error(TAG, "refresh devices: GetManagedObjects failed: %s",
+                  error != NULL ? error->message : "unknown error");
+        g_clear_error(&error);
+        return FALSE;
+    }
+
+    sync_devices_with_managed_objects(adapter, result);
+    g_variant_unref(result);
+    return TRUE;
+}
+
+// Make devices_cache match the devices of this adapter in a GetManagedObjects reply
+static void sync_devices_with_managed_objects(Adapter *adapter, GVariant *result) {
+    g_assert(adapter != NULL);
+    g_assert(result != NULL);
+
+    GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+    GVariantIter *iter = NULL;
+    const char *object_path = NULL;
+    GVariant *ifaces_and_properties = NULL;
+
+    g_variant_get(result, "(a{oa{sa{sv}}})", &iter);
+    while (g_variant_iter_loop(iter, "{&o@a{sa{sv}}}", &object_path, &ifaces_and_properties)) {
+        if (!is_device_path_of_adapter(adapter, object_path)) continue;
+
+        GVariant *properties = g_variant_lookup_value(ifaces_and_properties, INTERFACE_DEVICE,
+                                                      G_VARIANT_TYPE("a{sv}"));
+        if (properties == NULL) continue; // e.g. a service or characteristic object of a device
+
+        Device *device = g_hash_table_lookup(adapter->devices_cache, object_path);
+        if (device == NULL) {
+            device = binc_device_create(object_path, adapter);
+            g_hash_table_insert(adapter->devices_cache, g_strdup(binc_device_get_path(device)), device);
+            log_debug(TAG, "found device %s", object_path);
+        }
+
+        GVariantIter iter2;
+        const char *property_name = NULL;
+        GVariant *property_value = NULL;
+        g_variant_iter_init(&iter2, properties);
+        while (g_variant_iter_next(&iter2, "{&sv}", &property_name, &property_value)) {
+            binc_internal_device_update_property(device, property_name, property_value);
+            g_variant_unref(property_value);
+        }
+        g_variant_unref(properties);
+
+        // Key by the cache's own path string, which outlives `result`
+        g_hash_table_add(seen, (gpointer) binc_device_get_path(device));
+    }
+    g_variant_iter_free(iter);
+
+    // Drop devices BlueZ no longer has. Collect first: the removal callback may look at the cache.
+    GList *stale = NULL;
+    GHashTableIter cache_iter;
+    gpointer key = NULL;
+    gpointer value = NULL;
+    g_hash_table_iter_init(&cache_iter, adapter->devices_cache);
+    while (g_hash_table_iter_next(&cache_iter, &key, &value)) {
+        if (!g_hash_table_contains(seen, key)) {
+            stale = g_list_prepend(stale, g_strdup(key));
+        }
+    }
+    g_hash_table_destroy(seen);
+
+    for (GList *it = stale; it != NULL; it = it->next) {
+        Device *device = g_hash_table_lookup(adapter->devices_cache, it->data);
+        if (device != NULL) {
+            log_debug(TAG, "device %s is gone", (const char *) it->data);
+            deliver_device_removal(adapter, device);
+            g_hash_table_remove(adapter->devices_cache, it->data);
+        }
+    }
+    g_list_free_full(stale, g_free);
 }
 
 GList *binc_adapter_get_connected_devices(const Adapter *adapter) {
@@ -939,7 +1052,8 @@ static void binc_internal_set_property_cb(__attribute__((unused)) GObject *sourc
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -964,7 +1078,7 @@ static void adapter_set_property(Adapter *adapter, const char *property, GVarian
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           adapter->cancellable,
                            (GAsyncReadyCallback) binc_internal_set_property_cb,
                            adapter);
 }
@@ -1170,7 +1284,8 @@ static void binc_internal_stop_advertising_cb(__attribute__((unused)) GObject *s
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -1198,7 +1313,7 @@ void binc_adapter_stop_advertising(Adapter *adapter, Advertisement *advertisemen
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           adapter->cancellable,
                            (GAsyncReadyCallback) binc_internal_stop_advertising_cb, adapter);
     // Unexport now rather than in the reply: a start right after this stop (to change the
     // advertisement) exports it again, and a late unexport would remove that new export.
@@ -1213,7 +1328,8 @@ static void binc_internal_register_appl_cb(__attribute__((unused)) GObject *sour
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -1239,7 +1355,7 @@ void binc_adapter_register_application(Adapter *adapter, Application *applicatio
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           adapter->cancellable,
                            (GAsyncReadyCallback) binc_internal_register_appl_cb, adapter);
 
 }
@@ -1252,7 +1368,8 @@ static void binc_internal_unregister_appl_cb(__attribute__((unused)) GObject *so
     g_assert(adapter != NULL);
 
     GError *error = NULL;
-    GVariant *value = g_dbus_connection_call_finish(adapter->connection, res, &error);
+    GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) return; // the adapter was freed meanwhile
     if (value != NULL) {
         g_variant_unref(value);
     }
@@ -1278,7 +1395,7 @@ void binc_adapter_unregister_application(Adapter *adapter, Application *applicat
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
+                           adapter->cancellable,
                            (GAsyncReadyCallback) binc_internal_unregister_appl_cb, adapter);
 
 }
