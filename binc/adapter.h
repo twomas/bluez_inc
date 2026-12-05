@@ -98,6 +98,21 @@ void binc_adapter_power_on(Adapter *adapter);
 
 void binc_adapter_power_off(Adapter *adapter);
 
+/**
+ * Like binc_adapter_power_off, but waits until BlueZ has powered the adapter off. Use it when what
+ * comes next depends on the adapter being off, e.g. before freeing the adapter and creating it again:
+ * BlueZ reports the change to every D-Bus connection listening at that moment, so an asynchronous
+ * power-off can be reported to a connection opened after this one, which then sees a power loss.
+ *
+ * The powered state callback is called when BlueZ's PropertiesChanged signal arrives, as with
+ * binc_adapter_power_off. Blocks the calling thread; call it from the thread that runs binc's main
+ * context.
+ *
+ * @param timeout_msec how long to wait for BlueZ, in milliseconds, or -1 for the D-Bus default (25 s)
+ * @return TRUE if the adapter is off; FALSE with error set (if not NULL) otherwise
+ */
+gboolean binc_adapter_power_off_sync(Adapter *adapter, gint timeout_msec, GError **error);
+
 void binc_adapter_discoverable_on(Adapter *adapter);
 
 void binc_adapter_discoverable_off(Adapter *adapter);

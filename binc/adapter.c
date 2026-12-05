@@ -1095,6 +1095,32 @@ void binc_adapter_power_off(Adapter *adapter) {
     adapter_set_property(adapter, ADAPTER_PROPERTY_POWERED, g_variant_new("b", FALSE));
 }
 
+gboolean binc_adapter_power_off_sync(Adapter *adapter, gint timeout_msec, GError **error) {
+    g_assert(adapter != NULL);
+
+    GError *local_error = NULL;
+    GVariant *result = g_dbus_connection_call_sync(adapter->connection,
+                                                   BLUEZ_DBUS,
+                                                   adapter->path,
+                                                   INTERFACE_PROPERTIES,
+                                                   "Set",
+                                                   g_variant_new("(ssv)", INTERFACE_ADAPTER,
+                                                                 ADAPTER_PROPERTY_POWERED, g_variant_new("b", FALSE)),
+                                                   NULL,
+                                                   G_DBUS_CALL_FLAGS_NONE,
+                                                   timeout_msec,
+                                                   NULL,
+                                                   &local_error);
+    if (result == NULL) {
+        log_error(TAG, "failed to power off %s (error %d: %s)", adapter->path, local_error->code,
+                  local_error->message);
+        g_propagate_error(error, local_error);
+        return FALSE;
+    }
+    g_variant_unref(result);
+    return TRUE;
+}
+
 void binc_adapter_discoverable_on(Adapter *adapter) {
     g_assert(adapter != NULL);
 

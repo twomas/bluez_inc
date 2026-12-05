@@ -190,6 +190,11 @@ To disconnect a connected device, call `binc_device_disconnect(device)` and the 
 waits for BlueZ and tells you whether the device, and its bond, is gone. Either way, binc frees the
 `Device` when BlueZ reports the removal, so don't use the pointer after the call.
 
+`binc_adapter_power_off()` returns at once as well. `binc_adapter_power_off_sync(adapter, timeout_msec, &error)`
+returns once BlueZ has powered the adapter off. Use it before freeing an adapter that you create again
+right away: BlueZ reports the power-off to every connection listening at that moment, so an
+asynchronous power-off can reach the new connection, which then sees a power loss.
+
 ### Services, characteristics and their pointers
 
 When the services are resolved, binc reads the device's GATT tree (services, characteristics and
