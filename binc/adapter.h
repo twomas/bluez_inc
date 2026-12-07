@@ -47,6 +47,9 @@ typedef void (*AdapterAliasChangedCallback)(Adapter *adapter, const char *alias)
 
 typedef void (*RemoteCentralConnectionStateCallback)(Adapter *adapter, Device *device);
 
+typedef void (*AdapterDeviceDisconnectedCallback)(Adapter *adapter, Device *device, const char *reason,
+                                                  const char *message);
+
 
 Adapter *binc_adapter_get_default(GDBusConnection *dbusConnection);
 
@@ -170,6 +173,21 @@ void binc_adapter_register_application(Adapter *adapter, Application *applicatio
 void binc_adapter_unregister_application(Adapter *adapter, Application *application);
 
 void binc_adapter_set_remote_central_cb(Adapter *adapter, RemoteCentralConnectionStateCallback callback);
+
+/**
+ * Set the callback for why a device, central or peripheral, was disconnected
+ *
+ * It is called for BlueZ's Device1 "Disconnected" signal. Older BlueZ versions don't send that signal, so
+ * use the connection state callbacks to track the connection itself. The signal can come before or after
+ * the connection state changes.
+ *
+ * reason is a name such as "org.bluez.Reason.Timeout", "org.bluez.Reason.Local", "org.bluez.Reason.Remote" or
+ * "org.bluez.Reason.Authentication"; message is BlueZ's text for it. Both are only valid during the callback.
+ *
+ * @param adapter the adapter
+ * @param callback the callback, or NULL to remove it
+ */
+void binc_adapter_set_device_disconnected_cb(Adapter *adapter, AdapterDeviceDisconnectedCallback callback);
 
 void binc_adapter_set_user_data(Adapter *adapter, void *user_data);
 

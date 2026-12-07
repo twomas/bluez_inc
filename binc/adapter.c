@@ -57,6 +57,7 @@ static const char *const DEVICE_PROPERTY_MANUFACTURER_DATA = "ManufacturerData";
 static const char *const DEVICE_PROPERTY_SERVICE_DATA = "ServiceData";
 
 static const char *const SIGNAL_PROPERTIES_CHANGED = "PropertiesChanged";
+static const char *const DEVICE_SIGNAL_DISCONNECTED = "Disconnected";
 
 static const guint MAC_ADDRESS_LENGTH = 17;
 
@@ -91,6 +92,7 @@ struct binc_adapter {
     guint adapter_prop_changed;
     guint iface_added;
     guint iface_removed;
+    guint device_disconnected;
 
     AdapterDiscoveryResultCallback discoveryResultCallback;
     AdapterDeviceRemovalCallback deviceRemovalCallback;
@@ -98,6 +100,7 @@ struct binc_adapter {
     AdapterPoweredStateChangeCallback poweredStateCallback;
     AdapterAliasChangedCallback aliasChangedCallback;
     RemoteCentralConnectionStateCallback centralStateCallback;
+    AdapterDeviceDisconnectedCallback deviceDisconnectedCallback;
     void *user_data; // Borrowed
     GHashTable *devices_cache; // Owned
 
@@ -115,6 +118,8 @@ static void remove_signal_subscribers(Adapter *adapter) {
     adapter->iface_added = 0;
     g_dbus_connection_signal_unsubscribe(adapter->connection, adapter->iface_removed);
     adapter->iface_removed = 0;
+    g_dbus_connection_signal_unsubscribe(adapter->connection, adapter->device_disconnected);
+    adapter->device_disconnected = 0;
 }
 
 static gboolean is_device_path_of_adapter(const Adapter *adapter, const char *path) {
@@ -545,6 +550,31 @@ static void binc_internal_device_changed(__attribute__((unused)) GDBusConnection
         g_variant_iter_free(properties_invalidated);
 }
 
+static void binc_internal_device_disconnected(__attribute__((unused)) GDBusConnection *conn,
+                                              __attribute__((unused)) const gchar *sender,
+                                              const gchar *path,
+                                              __attribute__((unused)) const gchar *interface,
+                                              __attribute__((unused)) const gchar *signal,
+                                              GVariant *parameters,
+                                              void *user_data) {
+
+    Adapter *adapter = (Adapter *) user_data;
+    g_assert(adapter != NULL);
+
+    if (adapter->deviceDisconnectedCallback == NULL) return;
+    if (!g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ss)"))) return;
+
+    // Only devices of this adapter are in the cache
+    Device *device = g_hash_table_lookup(adapter->devices_cache, path);
+    if (device == NULL) return;
+
+    const char *reason = NULL;
+    const char *message = NULL;
+    g_variant_get(parameters, "(&s&s)", &reason, &message);
+    log_debug(TAG, "Device %s disconnected: %s (%s)", path, reason, message);
+    adapter->deviceDisconnectedCallback(adapter, device, reason, message);
+}
+
 static void setup_signal_subscribers(Adapter *adapter) {
     adapter->device_prop_changed = g_dbus_connection_signal_subscribe(adapter->connection,
                                                                       BLUEZ_DBUS,
@@ -589,6 +619,17 @@ static void setup_signal_subscribers(Adapter *adapter) {
                                                                 binc_internal_device_disappeared,
                                                                 adapter,
                                                                 NULL);
+
+    adapter->device_disconnected = g_dbus_connection_signal_subscribe(adapter->connection,
+                                                                      BLUEZ_DBUS,
+                                                                      INTERFACE_DEVICE,
+                                                                      DEVICE_SIGNAL_DISCONNECTED,
+                                                                      NULL,
+                                                                      NULL,
+                                                                      G_DBUS_SIGNAL_FLAGS_NONE,
+                                                                      binc_internal_device_disconnected,
+                                                                      adapter,
+                                                                      NULL);
 }
 
 const char *binc_adapter_get_name(const Adapter *adapter) {
@@ -1429,6 +1470,11 @@ void binc_adapter_unregister_application(Adapter *adapter, Application *applicat
 void binc_adapter_set_remote_central_cb(Adapter *adapter, RemoteCentralConnectionStateCallback callback) {
     g_assert(adapter != NULL);
     adapter->centralStateCallback = callback;
+}
+
+void binc_adapter_set_device_disconnected_cb(Adapter *adapter, AdapterDeviceDisconnectedCallback callback) {
+    g_assert(adapter != NULL);
+    adapter->deviceDisconnectedCallback = callback;
 }
 
 void binc_adapter_set_user_data(Adapter *adapter, void *user_data) {
