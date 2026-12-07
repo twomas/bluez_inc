@@ -23,6 +23,11 @@ add_subdirectory(examples/peripheral)
 
 include(CTest)
 if(BUILD_TESTING)
+	add_executable(adapter_test tests/adapter.c)
+	target_link_libraries(adapter_test Binc)
+	add_test(NAME adapter COMMAND adapter_test)
+	set_tests_properties(adapter PROPERTIES TIMEOUT 20)
+
 	add_executable(application_handles_test tests/application_handles.c)
 	target_link_libraries(application_handles_test Binc)
 	add_test(NAME application_handles COMMAND application_handles_test)

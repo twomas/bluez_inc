@@ -40,6 +40,7 @@ ctest --test-dir build --output-on-failure
 
 | Test | What it covers |
 |------|----------------|
+| `adapter` | Reporting why BlueZ disconnected a device |
 | `application_handles` | Stable local GATT handles and per-device notifications (peripheral role) |
 | `gatt_tree` | Keeping a device's GATT tree in line with BlueZ: object order, updates in place, removals, when a lookup reads the tree again |
 | `parser` | The `Parser` functions against IEEE 11073 and IEEE 754 |
@@ -185,6 +186,11 @@ void on_connection_state_changed(Device *device, ConnectionState state, GError *
 If a connection attempt fails or times out after 25 seconds, the *connection_state* callback is called with an error.
 
 To disconnect a connected device, call `binc_device_disconnect(device)` and the device will be disconnected. Again, the *connection_state* callback will be called. If you want to remove the device from the DBus after disconnecting, you call `binc_adapter_remove_device(default_adapter, device)`.
+
+To find out why a device was disconnected, set a callback with `binc_adapter_set_device_disconnected_cb(adapter, callback)`.
+It gets the reason from BlueZ, for example `org.bluez.Reason.Timeout` or `org.bluez.Reason.Authentication`, for
+devices you connected to and for centrals that connected to you. Older BlueZ versions don't report a reason, so keep
+using the *connection_state* callback to track the connection itself.
 
 `binc_adapter_remove_device()` returns at once. `binc_adapter_remove_device_sync(adapter, device, &error)`
 waits for BlueZ and tells you whether the device, and its bond, is gone. Either way, binc frees the
