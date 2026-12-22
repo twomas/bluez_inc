@@ -101,10 +101,12 @@ struct binc_adapter {
     AdapterAliasChangedCallback aliasChangedCallback;
     RemoteCentralConnectionStateCallback centralStateCallback;
     AdapterDeviceDisconnectedCallback deviceDisconnectedCallback;
+    AdapterAdvertisingResultCallback advertisingResultCallback;
     void *user_data; // Borrowed
     GHashTable *devices_cache; // Owned
 
     Advertisement *advertisement; // Borrowed
+    GList *pending_advertising_starts; // Owned list of borrowed StartAdvertisingCall, freed by their replies
 };
 
 static void remove_signal_subscribers(Adapter *adapter) {
@@ -154,6 +156,7 @@ void binc_adapter_free(Adapter *adapter) {
     // Drop the replies to our pending calls; the calls themselves still reach BlueZ
     g_cancellable_cancel(adapter->cancellable);
     g_clear_object(&adapter->cancellable);
+    g_clear_pointer(&adapter->pending_advertising_starts, g_list_free);
 
     remove_signal_subscribers(adapter);
 
@@ -1295,25 +1298,50 @@ Advertisement *binc_adapter_get_advertisement(const Adapter *adapter) {
 	return adapter->advertisement;
 }
 
+typedef struct {
+    Adapter *adapter; // Borrowed; the call is cancelled when it is freed
+    Advertisement *advertisement; // Borrowed; NULL once stopped, as the application may free it then
+} StartAdvertisingCall;
+
 static void binc_internal_start_advertising_cb(GObject *source_object,
                                                GAsyncResult *res,
                                                gpointer user_data) {
-    Advertisement *advertisement = (Advertisement *) user_data;
-    g_assert(advertisement != NULL);
+    StartAdvertisingCall *call = (StartAdvertisingCall *) user_data;
+    g_assert(call != NULL);
 
     GError *error = NULL;
     GVariant *value = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source_object), res, &error);
+    if (binc_call_was_cancelled(&error)) { // the adapter was freed meanwhile
+        g_free(call);
+        return;
+    }
     if (value != NULL) {
         g_variant_unref(value);
+    }
+
+    Adapter *adapter = call->adapter;
+    Advertisement *advertisement = call->advertisement;
+    adapter->pending_advertising_starts = g_list_remove(adapter->pending_advertising_starts, call);
+    g_free(call);
+
+    if (advertisement == NULL) {
+        // Stopped before BlueZ answered: the answer is about an advertisement the application gave up
+        log_debug(TAG, "ignoring the reply to a stopped advertisement");
+        g_clear_error(&error);
+        return;
     }
 
     if (error != NULL) {
         log_error(TAG, "failed to register advertisement (error %d: %s)", error->code, error->message);
         binc_advertisement_set_active(advertisement, FALSE);
-        g_clear_error(&error);
     } else {
         log_debug(TAG, "started advertising (%s)", binc_advertisement_get_path(advertisement));
     }
+
+    if (adapter->advertisingResultCallback != NULL) {
+        adapter->advertisingResultCallback(adapter, advertisement, error);
+    }
+    g_clear_error(&error);
 }
 
 void binc_adapter_start_advertising(Adapter *adapter, Advertisement *advertisement) {
@@ -1330,6 +1358,11 @@ void binc_adapter_start_advertising(Adapter *adapter, Advertisement *advertiseme
     binc_advertisement_register(advertisement, adapter);
     binc_advertisement_set_active(advertisement, TRUE);
 
+    StartAdvertisingCall *call = g_new0(StartAdvertisingCall, 1);
+    call->adapter = adapter;
+    call->advertisement = advertisement;
+    adapter->pending_advertising_starts = g_list_prepend(adapter->pending_advertising_starts, call);
+
     g_dbus_connection_call(binc_adapter_get_dbus_connection(adapter),
                            "org.bluez",
                            adapter->path,
@@ -1339,8 +1372,8 @@ void binc_adapter_start_advertising(Adapter *adapter, Advertisement *advertiseme
                            NULL,
                            G_DBUS_CALL_FLAGS_NONE,
                            -1,
-                           NULL,
-                           (GAsyncReadyCallback) binc_internal_start_advertising_cb, advertisement);
+                           adapter->cancellable,
+                           (GAsyncReadyCallback) binc_internal_start_advertising_cb, call);
 }
 
 static void binc_internal_stop_advertising_cb(__attribute__((unused)) GObject *source_object,
@@ -1371,6 +1404,14 @@ void binc_adapter_stop_advertising(Adapter *adapter, Advertisement *advertisemen
     g_assert(advertisement != NULL);
 
     binc_advertisement_set_active(advertisement, FALSE);
+    // A reply to an earlier start must not touch it: the application may free it after this stop,
+    // and a late failure would mark a new start of it inactive.
+    for (GList *iterator = adapter->pending_advertising_starts; iterator != NULL; iterator = iterator->next) {
+        StartAdvertisingCall *call = iterator->data;
+        if (call->advertisement == advertisement) {
+            call->advertisement = NULL;
+        }
+    }
     g_dbus_connection_call(binc_adapter_get_dbus_connection(adapter),
                            "org.bluez",
                            adapter->path,
@@ -1475,6 +1516,11 @@ void binc_adapter_set_remote_central_cb(Adapter *adapter, RemoteCentralConnectio
 void binc_adapter_set_device_disconnected_cb(Adapter *adapter, AdapterDeviceDisconnectedCallback callback) {
     g_assert(adapter != NULL);
     adapter->deviceDisconnectedCallback = callback;
+}
+
+void binc_adapter_set_advertising_result_cb(Adapter *adapter, AdapterAdvertisingResultCallback callback) {
+    g_assert(adapter != NULL);
+    adapter->advertisingResultCallback = callback;
 }
 
 void binc_adapter_set_user_data(Adapter *adapter, void *user_data) {

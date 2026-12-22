@@ -41,6 +41,7 @@ ctest --test-dir build --output-on-failure
 | Test | What it covers |
 |------|----------------|
 | `adapter` | Reporting why BlueZ disconnected a device |
+| `advertising` | The adapter's callback for the result of `binc_adapter_start_advertising()`: success, a refused registration and a retry, and no call after the adapter is freed |
 | `application_handles` | Stable local GATT handles and per-device notifications (peripheral role) |
 | `gatt_tree` | Keeping a device's GATT tree in line with BlueZ: object order, updates in place, removals, when a lookup reads the tree again |
 | `parser` | The `Parser` functions against IEEE 11073 and IEEE 754 |
