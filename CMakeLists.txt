@@ -28,6 +28,11 @@ if(BUILD_TESTING)
 	add_test(NAME adapter COMMAND adapter_test)
 	set_tests_properties(adapter PROPERTIES TIMEOUT 20)
 
+	add_executable(advertising_test tests/advertising.c)
+	target_link_libraries(advertising_test Binc)
+	add_test(NAME advertising COMMAND advertising_test)
+	set_tests_properties(advertising PROPERTIES TIMEOUT 20)
+
 	add_executable(application_handles_test tests/application_handles.c)
 	target_link_libraries(application_handles_test Binc)
 	add_test(NAME application_handles COMMAND application_handles_test)

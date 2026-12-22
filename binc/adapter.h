@@ -47,6 +47,9 @@ typedef void (*AdapterAliasChangedCallback)(Adapter *adapter, const char *alias)
 
 typedef void (*RemoteCentralConnectionStateCallback)(Adapter *adapter, Device *device);
 
+typedef void (*AdapterAdvertisingResultCallback)(Adapter *adapter, Advertisement *advertisement,
+                                                 const GError *error);
+
 typedef void (*AdapterDeviceDisconnectedCallback)(Adapter *adapter, Device *device, const char *reason,
                                                   const char *message);
 
@@ -167,6 +170,20 @@ gboolean binc_adapter_is_connectable(const Adapter *adapter);
 void binc_adapter_start_advertising(Adapter *adapter, Advertisement *advertisement);
 
 void binc_adapter_stop_advertising(Adapter *adapter, Advertisement *advertisement);
+
+/**
+ * Set the callback for the result of binc_adapter_start_advertising()
+ *
+ * It is called when BlueZ answers RegisterAdvertisement: error is NULL when BlueZ advertises it, otherwise
+ * BlueZ's error, and the advertisement is no longer active, so starting it again registers it again.
+ * BlueZ can refuse a registration, for example after a controller reset, so use this to retry.
+ * error is only valid during the callback. It is not called for a start that does nothing because the
+ * advertisement is already active, nor after the adapter is freed.
+ *
+ * @param adapter the adapter
+ * @param callback the callback, or NULL to remove it
+ */
+void binc_adapter_set_advertising_result_cb(Adapter *adapter, AdapterAdvertisingResultCallback callback);
 
 void binc_adapter_register_application(Adapter *adapter, Application *application);
 
